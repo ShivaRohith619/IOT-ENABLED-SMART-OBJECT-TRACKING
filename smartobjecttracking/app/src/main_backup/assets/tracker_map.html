@@ -1,0 +1,501 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport"
+          content="width=device-width, initial-scale=1.0">
+
+    <title>SmartTracker Map</title>
+
+    <link rel="stylesheet"
+          href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            font-family: Arial, sans-serif;
+            background: #0f172a;
+        }
+
+        #map {
+            width: 100%;
+            height: 100%;
+            background: #e2e8f0;
+        }
+
+        .legend {
+            position: absolute;
+            bottom: 30px;
+            left: 12px;
+            z-index: 1000;
+            background: rgba(15, 23, 42, 0.94);
+            color: white;
+            padding: 12px 16px;
+            border-radius: 14px;
+            font-size: 12px;
+            box-shadow: 0 4px 15px #0003;
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            margin: 7px 0;
+        }
+
+        .dot {
+            width: 11px;
+            height: 11px;
+            border-radius: 50%;
+        }
+
+        .blue { background: #2563eb; }
+        .red { background: #ef4444; }
+        .green { background: #22c55e; }
+
+        .controls {
+            position: absolute;
+            right: 12px;
+            top: 12px;
+            z-index: 1000;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .controls button {
+            background: #ffffff;
+            color: #0f172a;
+            border: none;
+            border-radius: 12px;
+            padding: 13px;
+            font-size: 12px;
+            font-weight: bold;
+            box-shadow: 0 3px 12px #0003;
+        }
+
+        #message {
+            position: absolute;
+            top: 12px;
+            left: 55px;
+            right: 105px;
+            z-index: 1000;
+            padding: 10px;
+            border-radius: 10px;
+            background: #0f172a;
+            color: white;
+            text-align: center;
+            font-size: 12px;
+        }
+
+        .user-marker {
+            width: 20px;
+            height: 20px;
+            border: 3px solid white;
+            border-radius: 50%;
+            background: #2563eb;
+            box-shadow: 0 0 0 7px #2563eb40;
+        }
+
+        .object-marker {
+            width: 32px;
+            height: 32px;
+            background: #ef4444;
+            border: 3px solid white;
+            border-radius: 50% 50% 50% 0;
+            transform: rotate(-45deg);
+            box-shadow: 0 3px 10px #0004;
+        }
+
+        .leaflet-popup-content-wrapper {
+            border-radius: 14px;
+        }
+
+        .leaflet-tooltip {
+            border-radius: 8px;
+            font-weight: bold;
+        }
+    </style>
+</head>
+
+<body>
+
+<div id="map"></div>
+
+<div id="message">
+    Waiting for location
+</div>
+
+<div class="controls">
+    <button onclick="centerUser()">My Location</button>
+    <button onclick="centerObject()">Last Seen</button>
+    <button onclick="fitAll()">Show Both</button>
+</div>
+
+<div class="legend">
+    <div class="legend-item">
+        <span class="dot blue"></span>
+        Your location
+    </div>
+
+    <div class="legend-item">
+        <span class="dot red"></span>
+        Last seen location
+    </div>
+
+    <div class="legend-item">
+        <span class="dot green"></span>
+        Geographical zone
+    </div>
+</div>
+
+<script>
+
+    let map;
+    let userMarker = null;
+    let objectMarker = null;
+    let accuracyCircle = null;
+    let distanceLine = null;
+    let zoneLayers = null;
+    let firstLocation = true;
+
+    function showMessage(message) {
+        const element = document.getElementById("message");
+        element.textContent = message;
+        element.style.display = message ? "block" : "none";
+    }
+
+    function validCoordinates(lat, lng) {
+        return typeof lat === "number" &&
+               typeof lng === "number" &&
+               Number.isFinite(lat) &&
+               Number.isFinite(lng) &&
+               lat >= -90 && lat <= 90 &&
+               lng >= -180 && lng <= 180;
+    }
+
+    function initializeMap() {
+
+        if (typeof L === "undefined") {
+            showMessage("Map unavailable. Check internet connection.");
+            return;
+        }
+
+        map = L.map("map", {
+            zoomControl: true,
+            attributionControl: true
+        }).setView([20.5937, 78.9629], 5);
+
+        const tiles = L.tileLayer(
+            "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            {
+                maxZoom: 19,
+                attribution: "&copy; OpenStreetMap contributors"
+            }
+        );
+
+        tiles.addTo(map);
+
+        tiles.on("tileerror", function () {
+            showMessage("Some map tiles are unavailable");
+        });
+
+        tiles.on("load", function () {
+            if (userMarker || objectMarker) {
+                showMessage("");
+            }
+        });
+
+        zoneLayers = L.layerGroup().addTo(map);
+    }
+
+    const userIcon = () => L.divIcon({
+        className: "",
+        html: '<div class="user-marker"></div>',
+        iconSize: [20, 20],
+        iconAnchor: [10, 10]
+    });
+
+    const objectIcon = () => L.divIcon({
+        className: "",
+        html: '<div class="object-marker"></div>',
+        iconSize: [32, 32],
+        iconAnchor: [16, 32]
+    });
+
+    function updateUserLocation(lat, lng, accuracy) {
+
+        if (!map || !validCoordinates(lat, lng)) {
+            return;
+        }
+
+        const position = [lat, lng];
+
+        if (!userMarker) {
+            userMarker = L.marker(position, {
+                icon: userIcon()
+            }).addTo(map);
+
+            userMarker.bindTooltip("You", {
+                permanent: true,
+                direction: "top",
+                offset: [0, -12]
+            });
+
+        } else {
+            userMarker.setLatLng(position);
+        }
+
+        if (accuracyCircle) {
+            map.removeLayer(accuracyCircle);
+            accuracyCircle = null;
+        }
+
+        if (Number.isFinite(accuracy) && accuracy > 0) {
+
+            accuracyCircle = L.circle(position, {
+                radius: accuracy,
+                color: "#2563eb",
+                fillColor: "#2563eb",
+                fillOpacity: 0.10,
+                weight: 1
+            }).addTo(map);
+        }
+
+        if (firstLocation) {
+            map.setView(position, 17);
+            firstLocation = false;
+        }
+
+        showMessage("");
+        updateDistanceLine();
+    }
+
+    function updateObjectLocation(
+        name, lat, lng, status, lastSeen, gateway
+    ) {
+
+        if (!map || !validCoordinates(lat, lng)) {
+            clearObjectLocation();
+            return;
+        }
+
+        const position = [lat, lng];
+
+        if (!objectMarker) {
+
+            objectMarker = L.marker(position, {
+                icon: objectIcon()
+            }).addTo(map);
+
+        } else {
+            objectMarker.setLatLng(position);
+        }
+
+        const popup = document.createElement("div");
+
+        const title = document.createElement("strong");
+        title.textContent = name || "Tracked object";
+        popup.appendChild(title);
+
+        [
+            "Status: " + (status || "Unknown"),
+            "Last seen: " + (lastSeen || "Unavailable"),
+            "Gateway: " + (gateway || "Unknown"),
+            "Recorded gateway location"
+        ].forEach(function (value) {
+            const line = document.createElement("div");
+            line.style.marginTop = "6px";
+            line.textContent = value;
+            popup.appendChild(line);
+        });
+
+        objectMarker.bindPopup(popup);
+
+        const label = document.createElement("span");
+        label.textContent = (name || "Object") + " · Last seen";
+
+        objectMarker.bindTooltip(label, {
+            permanent: true,
+            direction: "top",
+            offset: [0, -30]
+        });
+
+        if (firstLocation) {
+            map.setView(position, 17);
+            firstLocation = false;
+        }
+
+        showMessage("");
+        updateDistanceLine();
+    }
+
+    function clearObjectLocation() {
+
+        if (!map) return;
+
+        if (objectMarker) {
+            map.removeLayer(objectMarker);
+            objectMarker = null;
+        }
+
+        updateDistanceLine();
+    }
+
+    function clearUserLocation() {
+
+        if (!map) return;
+
+        if (userMarker) {
+            map.removeLayer(userMarker);
+            userMarker = null;
+        }
+
+        if (accuracyCircle) {
+            map.removeLayer(accuracyCircle);
+            accuracyCircle = null;
+        }
+
+        updateDistanceLine();
+    }
+
+    function updateDistanceLine() {
+
+        if (!map) return;
+
+        if (distanceLine) {
+            map.removeLayer(distanceLine);
+            distanceLine = null;
+        }
+
+        if (!userMarker || !objectMarker) {
+            return;
+        }
+
+        const user = userMarker.getLatLng();
+        const object = objectMarker.getLatLng();
+
+        const distance = user.distanceTo(object);
+
+        const formatted = distance >= 1000
+            ? (distance / 1000).toFixed(2) + " km"
+            : Math.round(distance) + " m";
+
+        distanceLine = L.polyline([user, object], {
+            color: "#475569",
+            weight: 3,
+            dashArray: "8, 8"
+        }).addTo(map);
+
+        distanceLine.bindTooltip(
+            formatted + " straight-line distance",
+            { sticky: true }
+        );
+    }
+
+    function updateZones(zones) {
+
+        if (!map || !zoneLayers) return;
+
+        zoneLayers.clearLayers();
+
+        if (!Array.isArray(zones)) return;
+
+        zones.forEach(function (zone) {
+
+            if (!validCoordinates(
+                zone.latitude, zone.longitude
+            )) return;
+
+            if (!Number.isFinite(zone.radius) ||
+                zone.radius <= 0) return;
+
+            const circle = L.circle(
+                [zone.latitude, zone.longitude],
+                {
+                    radius: zone.radius,
+                    color: "#16a34a",
+                    fillColor: "#22c55e",
+                    fillOpacity: 0.12,
+                    weight: 2,
+                    dashArray: "6, 6"
+                }
+            );
+
+            const label = document.createElement("span");
+            label.textContent = zone.name || "Zone";
+
+            circle.bindTooltip(label, {
+                permanent: true,
+                direction: "center"
+            });
+
+            circle.addTo(zoneLayers);
+        });
+    }
+
+    function centerUser() {
+
+        if (map && userMarker) {
+            map.flyTo(userMarker.getLatLng(), 17);
+        } else {
+            showMessage("Your location is unavailable");
+        }
+    }
+
+    function centerObject() {
+
+        if (map && objectMarker) {
+            map.flyTo(objectMarker.getLatLng(), 17);
+        } else {
+            showMessage("No recorded object location");
+        }
+    }
+
+    function fitAll() {
+
+        if (!map) return;
+
+        if (userMarker && objectMarker) {
+
+            map.fitBounds(
+                L.latLngBounds([
+                    userMarker.getLatLng(),
+                    objectMarker.getLatLng()
+                ]),
+                {
+                    padding: [60, 60],
+                    maxZoom: 18
+                }
+            );
+
+        } else if (userMarker) {
+            centerUser();
+        } else if (objectMarker) {
+            centerObject();
+        } else {
+            showMessage("No location available");
+        }
+    }
+
+    function refreshMap() {
+        if (map) {
+            map.invalidateSize();
+        }
+    }
+
+    window.addEventListener("load", initializeMap);
+
+</script>
+
+</body>
+</html>
